@@ -8,15 +8,16 @@ import tempfile
 import shutil
 import pandas as pd
 
-from transformers import Wav2Vec2FeatureExtractor
+from transformers import Wav2Vec2FeatureExtractor, AutoConfig, AutoModel
 from safetensors.torch import load_file as load_safetensors
+import sys
 
-# 注意：
-# 1. 请将定义 FinVoc2VecConfig 的文件命名为 finvoc2vec_config.py
-# 2. 请将定义 FinVoc2Vec 模型类的文件命名为 finvoc2vec_model.py
-# 3. 并与本脚本放在同一目录（即 roadshow_downloads）下，或调整下面的导入路径为你实际的包结构
-from finvoc2vec_config import FinVoc2VecConfig
-from finvoc2vec_model import FinVoc2Vec
+# 动态导入预训练模型目录中的配置和模型类
+def import_from_pretrained(model_dir):
+    sys.path.insert(0, model_dir)
+    from finvoc2vec_config import FinVoc2VecConfig
+    from finvoc2vec_model import FinVoc2Vec
+    return FinVoc2VecConfig, FinVoc2Vec
 
 
 def load_audio(path: str, target_sr: int = 16000):
@@ -124,52 +125,40 @@ def update_excel_with_embedding(
 
 
 def load_model_and_feature_extractor(model_dir: str, device: str = "cpu"):
-    """
-    从 save_pretrained 的目录加载：
-    - FinVoc2VecConfig
-    - FinVoc2Vec 模型
-    - Wav2Vec2 特征抽取器
-
-    说明：
-    这里不再使用 FinVoc2Vec.from_pretrained，而是手动加载 state_dict，
-    避免新版本 transformers 在 _finalize_model_loading 中访问 all_tied_weights_keys 报错。
-    """
+    """从预训练目录加载模型和特征提取器"""
+    # 动态导入模型类
+    FinVoc2VecConfig, FinVoc2Vec = import_from_pretrained(model_dir)
+    
+    # 加载配置
     config = FinVoc2VecConfig.from_pretrained(model_dir)
-
-    # 手动构建模型并加载权重，绕开 from_pretrained 的复杂逻辑
+    
+    # 构建模型
     model = FinVoc2Vec(config)
-
-    # 优先使用 safetensors 格式的权重文件（你当前权重为 model.safetensors）
+    
+    # 加载权重
     safetensors_path = os.path.join(model_dir, "model.safetensors")
     bin_path = os.path.join(model_dir, "pytorch_model.bin")
-
+    
     if os.path.isfile(safetensors_path):
         state_dict = load_safetensors(safetensors_path, device=device)
     elif os.path.isfile(bin_path):
         state_dict = torch.load(bin_path, map_location=device)
     else:
-        raise FileNotFoundError(
-            f"在模型目录中未找到权重文件: {safetensors_path} 或 {bin_path}"
-        )
-    # 如果 state_dict 是带有其它 key 的字典（如 {"model": ..., "state_dict": ...}），
-    # 可以在这里根据实际情况调整：
-    if isinstance(state_dict, dict) and "state_dict" in state_dict:
-        state_dict = state_dict["state_dict"]
-    elif isinstance(state_dict, dict) and "model" in state_dict:
-        state_dict = state_dict["model"]
-
-    model.load_state_dict(state_dict)
-
+        raise FileNotFoundError(f"未找到权重文件: {safetensors_path} 或 {bin_path}")
+    
+    # 加载权重，允许缺失 class_weights（因为它是 buffer，会自动初始化）
+    model.load_state_dict(state_dict, strict=False)
     model.to(device)
     model.eval()
-
+    
+    # 加载特征提取器
     feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(model_dir)
     return model, feature_extractor
 
 
 def extract_finvoc2vec(
-    model: FinVoc2Vec,
-    feature_extractor: Wav2Vec2FeatureExtractor,
+    model,
+    feature_extractor,
     audio: np.ndarray,
     sr: int,
     device: str = "cpu",
@@ -205,16 +194,28 @@ def extract_finvoc2vec(
 def process_single_file(
     mp3_path: str,
     out_dir: str,
-    model: FinVoc2Vec,
-    feature_extractor: Wav2Vec2FeatureExtractor,
+    model,
+    feature_extractor,
     sample_rate: int,
     device: str,
     use_logits: bool = True,
     original_xlsx: str | None = None,
     output_xlsx: str | None = None,
     xlsx_key_col: str = "文件名",
+    skip_existing: bool = True,
 ):
     os.makedirs(out_dir, exist_ok=True)
+
+    base = os.path.splitext(os.path.basename(mp3_path))[0]
+    
+    # 检查输出文件
+    npy_path = os.path.join(out_dir, base + ".npy")
+    csv_path = os.path.join(out_dir, base + ".csv")
+    
+    # 增量模式：如果文件已存在则跳过
+    if skip_existing and (os.path.exists(npy_path) or os.path.exists(csv_path)):
+        print(f"跳过（已存在）: {base}")
+        return
 
     audio, sr = load_audio(mp3_path, target_sr=sample_rate)
     emb = extract_finvoc2vec(
@@ -226,16 +227,27 @@ def process_single_file(
         use_logits=use_logits,
     )
 
-    base = os.path.splitext(os.path.basename(mp3_path))[0]
-    out_path = os.path.join(out_dir, base + ".npy")
-    np.save(out_path, emb)
-    print(f"已处理: {mp3_path} -> {out_path}")
+    # 保存为 NPY 格式
+    np.save(npy_path, emb)
+    
+    # 同时保存为 CSV 格式（更易读）
+    negative, neutral, positive = emb
+    df = pd.DataFrame([{
+        '文件名': base,
+        'negative': float(negative),
+        'neutral': float(neutral),
+        'positive': float(positive),
+        '预测': ['negative', 'neutral', 'positive'][np.argmax(emb)]
+    }])
+    df.to_csv(csv_path, index=False, encoding='utf-8-sig')
+    
+    print(f"已处理: {base} -> negative={negative:.4f}, neutral={neutral:.4f}, positive={positive:.4f}")
 
     # 如果提供了下载记录 xlsx，则顺便写入情感结果
     if original_xlsx is not None:
         try:
             update_excel_with_embedding(
-                npy_path=out_path,
+                npy_path=npy_path,
                 original_xlsx=original_xlsx,
                 output_xlsx=output_xlsx,
                 key_col=xlsx_key_col,
@@ -247,14 +259,15 @@ def process_single_file(
 def process_path(
     input_path: str,
     out_dir: str,
-    model: FinVoc2Vec,
-    feature_extractor: Wav2Vec2FeatureExtractor,
+    model,
+    feature_extractor,
     sample_rate: int,
     device: str,
     use_logits: bool = True,
     original_xlsx: str | None = None,
     output_xlsx: str | None = None,
     xlsx_key_col: str = "文件名",
+    skip_existing: bool = True,
 ):
     if os.path.isfile(input_path):
         process_single_file(
@@ -268,6 +281,7 @@ def process_path(
             original_xlsx=original_xlsx,
             output_xlsx=output_xlsx,
             xlsx_key_col=xlsx_key_col,
+            skip_existing=skip_existing,
         )
     else:
         for root, _, files in os.walk(input_path):
@@ -285,6 +299,7 @@ def process_path(
                         original_xlsx=original_xlsx,
                         output_xlsx=output_xlsx,
                         xlsx_key_col=xlsx_key_col,
+                        skip_existing=skip_existing,
                     )
 
 
@@ -294,18 +309,18 @@ def main():
     )
     parser.add_argument(
         "--model_dir",
-        required=True,
-        help="save_pretrained 保存的 FinVoc2Vec 模型目录，例如 D:\\project\\Friendly-Downloader\\roadshow_downloads\\FinVoc2Vec_code",
+        default="./finvoc2vec_pretrained",
+        help="FinVoc2Vec 模型目录（默认: ./finvoc2vec_pretrained）",
     )
     parser.add_argument(
         "--input",
         required=True,
-        help="输入：单个 mp3 文件路径，或包含 mp3 的目录路径",
+        help="输入 mp3 文件或目录",
     )
     parser.add_argument(
         "--out_dir",
-        required=True,
-        help="输出向量目录（每个 mp3 对应一个 .npy）",
+        default="./output",
+        help="输出目录（默认: ./output）",
     )
     parser.add_argument(
         "--sample_rate",
@@ -315,37 +330,55 @@ def main():
     )
     parser.add_argument(
         "--device",
-        default="cpu",
-        help="设备：cpu 或 cuda，例如 cuda:0",
+        default="auto",
+        help="设备：auto（自动检测）、cpu 或 cuda",
     )
     parser.add_argument(
         "--use_logits",
         action="store_true",
         help="使用 logits 作为向量（默认建议打开）",
     )
-    # Excel 相关参数：在下载记录的副本中写入情感结果
     parser.add_argument(
         "--xlsx",
-        default=r"D:\project\Friendly-Downloader\output_Vocaltone.xlsx",
-        help="原始下载记录 xlsx 路径（不会被修改，会在其基础上生成带情感结果的副本）",
+        default=None,
+        help="可选：Excel 文件路径，用于写入情感结果",
     )
     parser.add_argument(
         "--xlsx_output",
         default=None,
-        help="输出汇总 xlsx 路径；默认在原始文件旁生成 *_带情感结果.xlsx",
+        help="可选：输出 Excel 路径",
     )
     parser.add_argument(
         "--xlsx_key_col",
         default="文件名",
-        help="用于匹配行的列名（例如 '文件名'），将用 npy 文件名（不含扩展名）去匹配这一列",
+        help="Excel 匹配列名（默认: 文件名）",
+    )
+    parser.add_argument(
+        "--skip_existing",
+        action="store_true",
+        default=True,
+        help="跳过已处理的文件（增量模式，默认开启）",
+    )
+    parser.add_argument(
+        "--no_skip_existing",
+        action="store_false",
+        dest="skip_existing",
+        help="重新处理所有文件（覆盖已有结果）",
     )
 
     args = parser.parse_args()
 
-    device = args.device
-    if device.startswith("cuda") and not torch.cuda.is_available():
-        print("CUDA 不可用，自动切换为 CPU")
-        device = "cpu"
+    # 自动检测设备
+    if args.device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        print(f"自动检测设备: {device}")
+        if device == "cuda":
+            print(f"GPU: {torch.cuda.get_device_name(0)}")
+    else:
+        device = args.device
+        if device.startswith("cuda") and not torch.cuda.is_available():
+            print("CUDA 不可用，切换为 CPU")
+            device = "cpu"
 
     if not os.path.isdir(args.model_dir):
         raise FileNotFoundError(f"模型目录不存在: {args.model_dir}")
@@ -363,6 +396,7 @@ def main():
         original_xlsx=args.xlsx,
         output_xlsx=args.xlsx_output,
         xlsx_key_col=args.xlsx_key_col,
+        skip_existing=args.skip_existing,
     )
 
 

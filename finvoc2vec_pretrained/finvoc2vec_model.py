@@ -3,7 +3,11 @@ import torch.nn as nn
 from torch.nn import CrossEntropyLoss
 from transformers.models.wav2vec2.modeling_wav2vec2 import Wav2Vec2PreTrainedModel, Wav2Vec2Model
 from transformers import AutoConfig
-from .finvoc2vec_config import FinVoc2VecConfig
+
+try:
+    from .finvoc2vec_config import FinVoc2VecConfig
+except ImportError:
+    from finvoc2vec_config import FinVoc2VecConfig
 
 
 class FinVoc2Vec(Wav2Vec2PreTrainedModel):
@@ -23,7 +27,8 @@ class FinVoc2Vec(Wav2Vec2PreTrainedModel):
         for label, idx in model_config.label2id.items():
             class_weights[idx] = model_config.class_weights[label]
 
-        self.class_weights = torch.tensor(class_weights, dtype=torch.float32)
+        # 注册为 buffer，这样会自动跟随模型移动到 GPU
+        self.register_buffer('class_weights', torch.tensor(class_weights, dtype=torch.float32))
         self.loss_fct = CrossEntropyLoss(weight=self.class_weights)
 
         self.wav2vec2 = Wav2Vec2Model(model_config)
